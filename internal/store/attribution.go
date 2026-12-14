@@ -45,18 +45,48 @@ func DeriveModuleRoot(projectName, pkgImport string) string {
 	if pkgImport == "" {
 		return ""
 	}
-	if projectName != "" {
-		lowerPkg := strings.ToLower(pkgImport)
-		lowerProj := strings.ToLower(projectName)
-		if lowerPkg == lowerProj || strings.HasSuffix(lowerPkg, "/"+lowerProj) {
-			return pkgImport
-		}
-		needle := "/" + lowerProj + "/"
-		if idx := strings.Index(lowerPkg, needle); idx >= 0 {
-			return pkgImport[:idx+1+len(projectName)]
+	if projectName == "" {
+		return pkgImport
+	}
+
+	pkgSegs := strings.Split(pkgImport, "/")
+	projSegs := strings.Split(projectName, "/")
+	m, n := len(pkgSegs), len(projSegs)
+	if m < n {
+		return pkgImport
+	}
+	if segmentsEqualFold(pkgSegs[m-n:], projSegs) {
+		return pkgImport
+	}
+	for i := 1; i <= m-n-1; i++ {
+		if segmentsEqualFold(pkgSegs[i:i+n], projSegs) {
+			end := i + n - 1
+			for _, seg := range pkgSegs[:i+n] {
+				end += len(seg)
+			}
+			return pkgImport[:end]
 		}
 	}
 	return pkgImport
+}
+
+func segmentsEqualFold(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !strings.EqualFold(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasSegmentSuffixFold(p, seg string) bool {
+	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
+		return strings.EqualFold(p[idx+1:], seg)
+	}
+	return strings.EqualFold(p, seg)
 }
 
 // ScrubStack normalizes filesystem paths in a Go crash stack:
@@ -181,7 +211,7 @@ func scrubSingleFilePath(origPath, cleanRepo, cleanMod, cleanModCache, prevFuncP
 		if repoSeg, relAfterRepo, ok := strings.Cut(rest, "/"); ok && repoSeg != "" && relAfterRepo != "" {
 			if cleanMod != "" {
 				modRoot := DeriveModuleRoot(repoSeg, cleanMod)
-				if strings.HasSuffix(strings.ToLower(modRoot), "/"+strings.ToLower(repoSeg)) || strings.EqualFold(modRoot, repoSeg) {
+				if hasSegmentSuffixFold(modRoot, repoSeg) {
 					return modRoot + "/" + relAfterRepo
 				}
 				relDir := path.Dir(relAfterRepo)

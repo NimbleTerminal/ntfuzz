@@ -174,6 +174,22 @@ func TestScrubStackAndFingerprintInvariance(t *testing.T) {
 		t.Fatalf("render-time ScrubStack missing normalized paths:\n%s", scrubbedRender)
 	}
 
+	// Regression for crash #35: invalid UTF-8 or multi-byte case-folding length changes
+	// in modulePath must never cause out-of-bounds slicing in DeriveModuleRoot.
+	for _, modPath := range []string{
+		"\x80\x80/0000/0",
+		"İİ/0000/0",
+		"ȺȺ/0000/0",
+		"KK/0000/0",
+		"x/\u212ab/0",
+	} {
+		stack := "/repos/0000/0.go:0"
+		got := ScrubStack(stack, "0", modPath, "0")
+		if FingerprintStack(got) != FingerprintStack(stack) {
+			t.Fatalf("FingerprintStack mismatch for modPath=%q: got=%q", modPath, got)
+		}
+	}
+
 	if !HasProjectFrame(nt3dLocalPanicStack, "", "nimbleterminal.dev/nt3d") {
 		t.Fatal("expected HasProjectFrame=true for nt3dLocalPanicStack")
 	}
@@ -248,6 +264,60 @@ func TestDependencySourceURL(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := DependencySourceURL(tc.module, tc.version, tc.file, tc.line); got != tc.want {
 				t.Fatalf("DependencySourceURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDeriveModuleRoot(t *testing.T) {
+	tests := []struct {
+		name        string
+		projectName string
+		pkgImport   string
+		want        string
+	}{
+		{
+			name:        "subpackage of project module",
+			projectName: "nt3d",
+			pkgImport:   "nimbleterminal.dev/nt3d/mesh/gltf",
+			want:        "nimbleterminal.dev/nt3d",
+		},
+		{
+			name:        "preserves original casing of module path",
+			projectName: "ntcharts",
+			pkgImport:   "github.com/NimbleMarkets/NTCharts/canvas",
+			want:        "github.com/NimbleMarkets/NTCharts",
+		},
+		{
+			name:        "owner and repo share same name",
+			projectName: "cli",
+			pkgImport:   "github.com/cli/cli",
+			want:        "github.com/cli/cli",
+		},
+		{
+			name:        "invalid UTF-8 bytes before matching segment (crash #35)",
+			projectName: "0000",
+			pkgImport:   "\x80\x80/0000/0",
+			want:        "\x80\x80/0000",
+		},
+		{
+			name:        "unicode uppercase expanding on lowercase (U+0130, U+023A)",
+			projectName: "0000",
+			pkgImport:   "İȺ/0000/sub",
+			want:        "İȺ/0000",
+		},
+		{
+			name:        "unicode Kelvin sign folding to ASCII k with different byte length",
+			projectName: "kb",
+			pkgImport:   "example.com/\u212ab/sub",
+			want:        "example.com/\u212ab",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DeriveModuleRoot(tc.projectName, tc.pkgImport); got != tc.want {
+				t.Fatalf("DeriveModuleRoot(%q, %q) = %q, want %q", tc.projectName, tc.pkgImport, got, tc.want)
 			}
 		})
 	}

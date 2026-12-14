@@ -207,6 +207,9 @@ func FuzzAttributeAndScrubStack(f *testing.F) {
 		"/var/lib/ntfuzz/.cache/go-mod",
 	)
 	f.Add("0.go:/0/0@v0/0.go:0", "0", "0", "0")
+	f.Add("/repos/0000/0.go:0", "0", "\x80\x80/0000/0", "0")
+	f.Add("/repos/0000/0.go:0", "0", "İİ/0000/0", "0")
+	f.Add("/repos/kb/0.go:0", "0", "example.com/\u212ab/sub", "0")
 	f.Add("", "", "", "")
 
 	f.Fuzz(func(t *testing.T, stack, repoDir, modulePath, goModCache string) {
