@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
 
@@ -118,8 +119,16 @@ func ParseConfig(data []byte) (Config, error) {
 		if p.Repo == "" {
 			return Config{}, fmt.Errorf("project %q is missing repo", p.Name)
 		}
+		if strings.HasPrefix(p.Repo, "-") {
+			return Config{}, fmt.Errorf("project %q invalid repo %q: must not start with '-'", p.Name, store.RedactRepoURL(p.Repo))
+		}
 		if store.HasEmbeddedRepoCredentials(p.Repo) {
 			return Config{}, fmt.Errorf("project %q repo URL must not contain embedded credentials; see docs/deployment-cookbook.md 'Private repositories'", p.Name)
+		}
+		if p.Branch != "" {
+			if err := validateBranchName(p.Branch); err != nil {
+				return Config{}, fmt.Errorf("project %q invalid branch %q: %w", p.Name, p.Branch, err)
+			}
 		}
 		if p.FuzzTime != "" {
 			if d, err := time.ParseDuration(p.FuzzTime); err != nil || d <= 0 {
@@ -137,6 +146,45 @@ func validateProjectName(name string) error {
 	for _, r := range name {
 		if unicode.IsControl(r) {
 			return fmt.Errorf("control characters are not allowed")
+		}
+	}
+	return nil
+}
+
+// validateBranchName enforces Git branch naming rules (matching git-check-ref-format
+// for refs/heads/<branch>) and rejects leading '-' so a branch name cannot be parsed
+// as a command-line option by git subprocesses.
+func validateBranchName(branch string) error {
+	if branch == "" {
+		return fmt.Errorf("branch name must not be empty")
+	}
+	if !utf8.ValidString(branch) {
+		return fmt.Errorf("must be valid UTF-8")
+	}
+	if strings.HasPrefix(branch, "-") {
+		return fmt.Errorf("must not start with '-'")
+	}
+	if branch == "HEAD" || branch == "@" {
+		return fmt.Errorf("%q is not a valid branch name", branch)
+	}
+	if strings.HasPrefix(branch, "/") || strings.HasSuffix(branch, "/") || strings.HasSuffix(branch, ".") {
+		return fmt.Errorf("must not start or end with '/' or end with '.'")
+	}
+	if strings.Contains(branch, "..") || strings.Contains(branch, "@{") || strings.Contains(branch, "//") {
+		return fmt.Errorf("must not contain '..', '@{', or '//'")
+	}
+	for _, r := range branch {
+		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return fmt.Errorf("control characters and spaces are not allowed")
+		}
+		switch r {
+		case '~', '^', ':', '?', '*', '[', '\\':
+			return fmt.Errorf("character %q is not allowed in a Git branch name", r)
+		}
+	}
+	for _, part := range strings.Split(branch, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return fmt.Errorf("path component %q must not start with '.' or end with '.lock'", part)
 		}
 	}
 	return nil

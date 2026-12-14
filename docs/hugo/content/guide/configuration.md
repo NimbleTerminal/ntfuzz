@@ -56,7 +56,7 @@ projects:
 | --- | --- | --- | --- |
 | `name` | `string` | *(required)* | Unique identifier for the project in DuckDB, the TUI, `/api/projects`, and directory paths (`<work_dir>/<name>` and `<corpus_dir>/<name>`). Must not contain path separators (`/` or `\`), `..`, or control characters. |
 | `repo` | `string` | *(required)* | Local directory path (such as `./examples/demo-parser` or `/srv/src/myrepo`) or remote Git URL (`https://github.com/org/repo.git` or `git@github.com:org/repo.git`). Must not contain embedded credentials (`https://user:token@host/...`). |
-| `branch` | `string` | `""` (remote default branch) | Optional Git branch to clone (`git clone --depth 1 --branch <branch>`) and track (`git checkout <branch>` + `git pull --ff-only`) on each discovery round. Ignored for local non-Git paths. |
+| `branch` | `string` | `""` (remote default branch) | Optional Git branch to clone (`git clone --depth 1 --branch <branch>`) and sync (`git fetch --depth 1 -- origin refs/heads/<branch>` + `git reset --hard FETCH_HEAD`) on each discovery round. Must be a valid Git branch name (cannot start with `-`). Ignored for local non-Git paths. |
 | `fuzztime` | `duration` | `default_fuzztime` (`10s`) | Per-target `go test -fuzztime` budget for this project. Must be a positive Go duration string (such as `6s`, `20s`, `1m`). A runner timeout of `fuzztime + 45s` is enforced per target invocation. |
 | `corpus_dir` | `string` | `<top-level corpus_dir>/<name>` | Override the persistent corpus directory for this specific project. Inside this directory, `ntfuzz` maintains `cache/<pkg-segment>/<Target>` (passed to `-test.fuzzcachedir`) and `crashes/<pkg-segment>/<Target>/<input-hash>`. |
 | `public_inputs` | `bool` | `false` | Opt-in flag allowing the read-only snapshot viewer (`ntfuzz view`) to serve raw crash reproducer files from `GET /api/crashes/{id}/input` and retain `input_bytes` in published snapshot databases. When `false`, published snapshots strip `input_bytes` for the project and `ntfuzz view` returns `403 Forbidden` on `/api/crashes/{id}/input`. |
@@ -67,7 +67,7 @@ projects:
 ## Multi-module discovery and target scheduling
 
 During each round, `ntfuzz`:
-1. Syncs each project (`git clone --depth 1` on first sight, or `git pull --ff-only` on subsequent rounds) and records `git_sha`, `dirty` state, and `go_version`. If a pull fails, `ntfuzz` records the redacted error in `sync_error` without advancing `last_synced`.
+1. Syncs each project (`git clone --depth 1` on first sight, or `git fetch --depth 1` + `git reset --hard FETCH_HEAD` on subsequent rounds) and records `git_sha`, `dirty` state, and `go_version`. If a sync fails, `ntfuzz` records the redacted error in `sync_error` without advancing `last_synced`.
 2. Walks the repository tree to find every `go.mod` file (skipping hidden directories, `vendor`, `node_modules`, `testdata`, and `bin`), parses `*_test.go` files while respecting `//go:build` constraints, and registers every `FuzzXxx(f *testing.F)` function as a target. Removed targets are marked `active = FALSE`.
 3. Schedules targets across `--workers N` concurrent local workers (`GOMAXPROCS=1` and `-parallel=1` per worker) with per-module exclusion so two workers never contend on the same Go module directory at the same time. Targets with pending crash replays run first; targets that recently discovered new corpus entries are prioritized ahead of flat targets.
 

@@ -34,11 +34,12 @@ type DiscoveredTarget struct {
 }
 
 // EnsureCheckout ensures the project repository is available locally and returns its directory and git revision metadata.
-// If a remote git pull fails, it returns the current CheckoutInfo along with a non-nil error so callers can surface
+// If a remote git fetch/sync fails, it returns the current CheckoutInfo along with a non-nil error so callers can surface
 // the failure without advancing last_synced.
 func EnsureCheckout(ctx context.Context, proj ProjectConfig, workDir string) (CheckoutInfo, error) {
 	goVer := detectGoVersion(ctx)
 	repo := strings.TrimSpace(proj.Repo)
+	branch := strings.TrimSpace(proj.Branch)
 
 	if info, err := os.Stat(repo); err == nil && info.IsDir() {
 		abs, err := filepath.Abs(repo)
@@ -61,28 +62,51 @@ func EnsureCheckout(ctx context.Context, proj ProjectConfig, workDir string) (Ch
 		return CheckoutInfo{GoVersion: goVer}, fmt.Errorf("mkdir workDir %q: %w", workDir, err)
 	}
 
-	dest := filepath.Join(workDir, proj.Name)
-	if absDest, err := filepath.Abs(dest); err == nil {
-		dest = absDest
+	absWorkDir := workDir
+	if resolved, err := filepath.Abs(workDir); err == nil {
+		absWorkDir = resolved
 	}
+	dest := filepath.Join(absWorkDir, proj.Name)
+	redactPaths := []string{dest, absWorkDir, workDir}
 
 	gitDir := filepath.Join(dest, ".git")
 	if _, err := os.Stat(gitDir); err == nil {
-		// Managed remote clones under workDir should never retain untracked, ignored,
-		// or modified files (such as go.sum or leftover test artifacts written by go test)
-		// that would block git checkout or git pull --ff-only.
-		_ = runGit(ctx, dest, "reset", "--hard")
-		_ = runGit(ctx, dest, "clean", "-fdx")
-		if proj.Branch != "" {
-			if err := runGit(ctx, dest, "checkout", proj.Branch); err != nil {
+		// Managed remote clones under workDir are read-only mirrors: always discard
+		// modified, untracked, or ignored files left behind by prior `go test` runs
+		// (such as go.sum or testdata/fuzz/ crash files) before fetching so a
+		// failed fetch never reports the cached checkout as dirty.
+		_ = runGitSanitized(ctx, dest, redactPaths, "reset", "--hard")
+		_ = runGitSanitized(ctx, dest, redactPaths, "clean", "-fdx")
+
+		if strings.HasPrefix(repo, "-") {
+			sha, dirty := inspectGitRevision(ctx, dest)
+			return CheckoutInfo{RepoDir: dest, GitSHA: sha, Dirty: dirty, GoVersion: goVer}, fmt.Errorf("invalid repo %q: must not start with '-'", RedactRepoURL(repo))
+		}
+		if branch != "" {
+			if err := validateBranchName(branch); err != nil {
+				sha, dirty := inspectGitRevision(ctx, dest)
+				return CheckoutInfo{RepoDir: dest, GitSHA: sha, Dirty: dirty, GoVersion: goVer}, fmt.Errorf("invalid branch %q: %w", branch, err)
+			}
+		}
+		if err := runGitSanitized(ctx, dest, redactPaths, "remote", "set-url", "--", "origin", repo); err != nil {
+			if addErr := runGitSanitized(ctx, dest, redactPaths, "remote", "add", "--", "origin", repo); addErr != nil {
 				sha, dirty := inspectGitRevision(ctx, dest)
 				return CheckoutInfo{RepoDir: dest, GitSHA: sha, Dirty: dirty, GoVersion: goVer}, err
 			}
 		}
-		if err := runGit(ctx, dest, "pull", "--ff-only"); err != nil {
+		fetchRef := "HEAD"
+		if branch != "" {
+			fetchRef = "refs/heads/" + branch
+		}
+		if err := runGitSanitized(ctx, dest, redactPaths, "fetch", "--depth", "1", "--", "origin", fetchRef); err != nil {
 			sha, dirty := inspectGitRevision(ctx, dest)
 			return CheckoutInfo{RepoDir: dest, GitSHA: sha, Dirty: dirty, GoVersion: goVer}, err
 		}
+		if err := runGitSanitized(ctx, dest, redactPaths, "reset", "--hard", "FETCH_HEAD"); err != nil {
+			sha, dirty := inspectGitRevision(ctx, dest)
+			return CheckoutInfo{RepoDir: dest, GitSHA: sha, Dirty: dirty, GoVersion: goVer}, err
+		}
+		_ = runGitSanitized(ctx, dest, redactPaths, "clean", "-fdx")
 		sha, dirty := inspectGitRevision(ctx, dest)
 		return CheckoutInfo{
 			RepoDir:   dest,
@@ -92,12 +116,21 @@ func EnsureCheckout(ctx context.Context, proj ProjectConfig, workDir string) (Ch
 		}, nil
 	}
 
-	args := []string{"clone", "--depth", "1"}
-	if proj.Branch != "" {
-		args = append(args, "--branch", proj.Branch)
+	if strings.HasPrefix(repo, "-") {
+		return CheckoutInfo{GoVersion: goVer}, fmt.Errorf("invalid repo %q: must not start with '-'", RedactRepoURL(repo))
 	}
-	args = append(args, repo, dest)
-	if err := runGit(ctx, "", args...); err != nil {
+	if branch != "" {
+		if err := validateBranchName(branch); err != nil {
+			return CheckoutInfo{GoVersion: goVer}, fmt.Errorf("invalid branch %q: %w", branch, err)
+		}
+	}
+
+	args := []string{"clone", "--depth", "1"}
+	if branch != "" {
+		args = append(args, "--branch", branch)
+	}
+	args = append(args, "--", repo, dest)
+	if err := runGitSanitized(ctx, "", redactPaths, args...); err != nil {
 		return CheckoutInfo{GoVersion: goVer}, err
 	}
 
@@ -194,12 +227,40 @@ func isGitAuthFailure(output string) bool {
 	return false
 }
 
-func formatGitCommandError(dir string, args []string, err error, out []byte) error {
+func compactGitDiagnostic(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	var nonHint, all []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		collapsed := strings.Join(strings.Fields(trimmed), " ")
+		all = append(all, collapsed)
+		if trimmed != "hint:" && !strings.HasPrefix(trimmed, "hint:") {
+			nonHint = append(nonHint, collapsed)
+		}
+	}
+	if len(nonHint) > 0 {
+		return strings.Join(nonHint, "; ")
+	}
+	return strings.Join(all, "; ")
+}
+
+func formatGitCommandError(dir string, args []string, err error, out []byte, extraPaths ...string) error {
+	paths := make([]string, 0, 1+len(extraPaths))
+	if dir != "" {
+		paths = append(paths, dir)
+	}
+	paths = append(paths, extraPaths...)
+
+	// Sanitize local paths, home dir, and credentials before compactGitDiagnostic
+	// collapses consecutive spaces/tabs so paths containing whitespace still match.
 	redactedArgs := make([]string, len(args))
 	for i, a := range args {
-		redactedArgs[i] = sanitizeDiagnostic(RedactRepoURL(a), dir)
+		redactedArgs[i] = compactGitDiagnostic(sanitizeDiagnostic(RedactRepoURL(a), paths...))
 	}
-	outStr := sanitizeDiagnostic(strings.TrimSpace(string(out)), dir)
+	outStr := compactGitDiagnostic(sanitizeDiagnostic(string(out), paths...))
 	msg := fmt.Errorf("git %s: %w (%s)", strings.Join(redactedArgs, " "), err, outStr)
 	if len(args) > 0 && (args[0] == "clone" || args[0] == "pull" || args[0] == "fetch" || args[0] == "checkout") && isGitAuthFailure(outStr) {
 		return fmt.Errorf("%w: %s", msg, privateRepoAuthHint)
@@ -208,6 +269,10 @@ func formatGitCommandError(dir string, args []string, err error, out []byte) err
 }
 
 func runGit(ctx context.Context, dir string, args ...string) error {
+	return runGitSanitized(ctx, dir, nil, args...)
+}
+
+func runGitSanitized(ctx context.Context, dir string, extraPaths []string, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -215,7 +280,7 @@ func runGit(ctx context.Context, dir string, args ...string) error {
 	cmd.Env = gitEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return formatGitCommandError(dir, args, err, out)
+		return formatGitCommandError(dir, args, err, out, extraPaths...)
 	}
 	return nil
 }

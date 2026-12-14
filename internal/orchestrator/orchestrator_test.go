@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -701,5 +702,236 @@ func TestEnsureCheckoutCleansUntrackedFilesBeforePull(t *testing.T) {
 	gotSum, err := os.ReadFile(filepath.Join(info2.RepoDir, "go.sum"))
 	if err != nil || string(gotSum) != "tracked upstream sum\n" {
 		t.Fatalf("unexpected go.sum after pull: %q (err=%v)", gotSum, err)
+	}
+}
+
+func TestEnsureCheckoutHandlesForcePushBranchSwitchAndRepoChange(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	upstream := filepath.Join(tmp, "upstream")
+	upstream2 := filepath.Join(tmp, "upstream2")
+	for _, dir := range []string{upstream, upstream2} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{
+			{"init", "-b", "main"},
+			{"config", "user.email", "test@example.com"},
+			{"config", "user.name", "Test"},
+		} {
+			if err := runGit(ctx, dir, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	writeAndCommit := func(dir, file, content, msg string, amend bool) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runGit(ctx, dir, "add", file); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"commit", "-m", msg}
+		if amend {
+			args = []string{"commit", "--amend", "-m", msg}
+		}
+		if err := runGit(ctx, dir, args...); err != nil {
+			t.Fatal(err)
+		}
+		sha, _ := inspectGitRevision(ctx, dir)
+		return sha
+	}
+
+	sha1 := writeAndCommit(upstream, "go.mod", "module example.com/nttypeset\n\ngo 1.22\n", "c1", false)
+	sha2 := writeAndCommit(upstream, "lib.go", "package nttypeset\nconst V = 1\n", "c2", false)
+
+	workDir := filepath.Join(tmp, "repos")
+	proj := ProjectConfig{
+		Name: "nttypeset",
+		Repo: "file://" + filepath.ToSlash(upstream),
+	}
+	info, err := EnsureCheckout(ctx, proj, workDir)
+	if err != nil {
+		t.Fatalf("initial EnsureCheckout: %v", err)
+	}
+	if info.GitSHA != sha2 || info.GitSHA == sha1 {
+		t.Fatalf("expected initial sha %s, got %s", sha2, info.GitSHA)
+	}
+
+	// 1. Upstream force-pushes an amended tip commit (diverging from shallow clone HEAD).
+	shaAmended := writeAndCommit(upstream, "lib.go", "package nttypeset\nconst V = 2\n", "c2-amended", true)
+	info, err = EnsureCheckout(ctx, proj, workDir)
+	if err != nil {
+		t.Fatalf("EnsureCheckout after upstream amend/force-push failed: %v", err)
+	}
+	if info.GitSHA != shaAmended || info.Dirty {
+		t.Fatalf("expected amended sha %s (dirty=false), got sha=%s dirty=%v", shaAmended, info.GitSHA, info.Dirty)
+	}
+	gotLib, err := os.ReadFile(filepath.Join(info.RepoDir, "lib.go"))
+	if err != nil || !strings.Contains(string(gotLib), "const V = 2") {
+		t.Fatalf("expected updated lib.go after force-push sync, got %q (err=%v)", gotLib, err)
+	}
+
+	// 2. Switch configured branch to a new branch created after the single-branch shallow clone, then force-amend it.
+	if err := runGit(ctx, upstream, "checkout", "-b", "next"); err != nil {
+		t.Fatal(err)
+	}
+	shaNext := writeAndCommit(upstream, "next.go", "package nttypeset\nconst Next = 1\n", "next-1", false)
+	proj.Branch = "next"
+	info, err = EnsureCheckout(ctx, proj, workDir)
+	if err != nil {
+		t.Fatalf("EnsureCheckout on newly configured branch failed: %v", err)
+	}
+	if info.GitSHA != shaNext || info.Dirty {
+		t.Fatalf("expected branch next sha %s, got %s (dirty=%v)", shaNext, info.GitSHA, info.Dirty)
+	}
+	shaNextAmended := writeAndCommit(upstream, "next.go", "package nttypeset\nconst Next = 2\n", "next-1-amended", true)
+	info, err = EnsureCheckout(ctx, proj, workDir)
+	if err != nil {
+		t.Fatalf("EnsureCheckout after branch force-amend failed: %v", err)
+	}
+	if info.GitSHA != shaNextAmended {
+		t.Fatalf("expected amended branch sha %s, got %s", shaNextAmended, info.GitSHA)
+	}
+
+	// 3. Failed fetch cleans leftover go test artifacts BEFORE fetching so the cached checkout
+	// is never falsely marked dirty when a fetch fails, while preserving the last valid SHA.
+	if err := os.WriteFile(filepath.Join(info.RepoDir, "go.sum"), []byte("leftover sum\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	crashDir := filepath.Join(info.RepoDir, "testdata", "fuzz", "FuzzLayout")
+	if err := os.MkdirAll(crashDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(crashDir, "crash123"), []byte("go test fuzz v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(info.RepoDir, "next.go"), []byte("dirty tracked edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	proj.Branch = "nonexistent-branch"
+	failedInfo, err := EnsureCheckout(ctx, proj, workDir)
+	if err == nil {
+		t.Fatal("expected EnsureCheckout to fail for nonexistent branch")
+	}
+	if failedInfo.GitSHA != shaNextAmended || failedInfo.Dirty {
+		t.Fatalf("expected failed fetch to clean artifacts and preserve previous clean sha %s (dirty=false), got sha=%s dirty=%v", shaNextAmended, failedInfo.GitSHA, failedInfo.Dirty)
+	}
+
+	// 4. Branch sharing a name with a tag syncs refs/heads/<branch>, not refs/tags/<branch>.
+	if err := runGit(ctx, upstream, "checkout", "main"); err != nil {
+		t.Fatal(err)
+	}
+	shaTagV2 := writeAndCommit(upstream, "tag.go", "package nttypeset\nconst Tag = true\n", "tag-v2-commit", false)
+	if err := runGit(ctx, upstream, "tag", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGit(ctx, upstream, "checkout", "-b", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	shaBranchV2a := writeAndCommit(upstream, "branch_v2.go", "package nttypeset\nconst BranchV2 = 1\n", "branch-v2-1", false)
+	projTagCollide := ProjectConfig{
+		Name:   "nttypeset-v2",
+		Repo:   "file://" + filepath.ToSlash(upstream),
+		Branch: "v2",
+	}
+	v2Info1, err := EnsureCheckout(ctx, projTagCollide, workDir)
+	if err != nil {
+		t.Fatalf("initial EnsureCheckout with colliding branch/tag name failed: %v", err)
+	}
+	if v2Info1.GitSHA != shaBranchV2a || v2Info1.GitSHA == shaTagV2 {
+		t.Fatalf("expected initial clone to pick branch v2 (%s) not tag (%s), got %s", shaBranchV2a, shaTagV2, v2Info1.GitSHA)
+	}
+	shaBranchV2b := writeAndCommit(upstream, "branch_v2.go", "package nttypeset\nconst BranchV2 = 2\n", "branch-v2-2", false)
+	v2Info2, err := EnsureCheckout(ctx, projTagCollide, workDir)
+	if err != nil {
+		t.Fatalf("subsequent EnsureCheckout with colliding branch/tag name failed: %v", err)
+	}
+	if v2Info2.GitSHA != shaBranchV2b {
+		t.Fatalf("expected subsequent fetch to track refs/heads/v2 (%s) rather than refs/tags/v2 (%s), got %s", shaBranchV2b, shaTagV2, v2Info2.GitSHA)
+	}
+
+	// 5. Switching Repo URL to a different repository reconciles origin and resets cleanly.
+	shaRepo2 := writeAndCommit(upstream2, "go.mod", "module example.com/nttypeset/v2\n\ngo 1.22\n", "v2-root", false)
+	proj.Branch = ""
+	proj.Repo = "file://" + filepath.ToSlash(upstream2)
+	info, err = EnsureCheckout(ctx, proj, workDir)
+	if err != nil {
+		t.Fatalf("EnsureCheckout after repo URL change failed: %v", err)
+	}
+	if info.GitSHA != shaRepo2 || info.Dirty {
+		t.Fatalf("expected repo2 sha %s, got %s (dirty=%v)", shaRepo2, info.GitSHA, info.Dirty)
+	}
+	if _, err := os.Stat(filepath.Join(info.RepoDir, "next.go")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale file next.go from previous repo to be removed, err=%v", err)
+	}
+
+	// 6. formatGitCommandError strips multi-line git hint noise while keeping fatal diagnostics on one line,
+	// and redacts local paths containing multiple spaces/tabs BEFORE whitespace compaction.
+	spacedDir := filepath.Join(tmp, "work  dir\twith  spaces", "nttypeset")
+	gitOut := fmt.Sprintf("Cloning into '%s'...\nhint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint:\tgit merge --no-ff\nfatal: repository at %s failed\n", spacedDir, spacedDir)
+	formatted := formatGitCommandError(spacedDir, []string{"clone", "--depth", "1", "--", "https://github.com/org/repo.git", spacedDir}, errors.New("exit status 128"), []byte(gitOut)).Error()
+	if strings.Contains(formatted, "\n") || strings.Contains(formatted, "hint:") || !strings.Contains(formatted, "fatal: repository at <path> failed") {
+		t.Fatalf("expected compact single-line fatal git error with redacted spaced path and no hints, got %q", formatted)
+	}
+	if strings.Contains(formatted, "work") || strings.Contains(formatted, "spaces") {
+		t.Fatalf("expected spaced/tabbed local path to be redacted before whitespace compaction, got %q", formatted)
+	}
+}
+
+func TestValidateBranchAndRepoRejectOptionInjection(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	validBranches := []string{"main", "v2", "release/2026.12", "feature/foo_bar-1"}
+	for _, b := range validBranches {
+		yaml := fmt.Sprintf("projects:\n  - name: p\n    repo: https://github.com/org/repo.git\n    branch: %q\n", b)
+		if _, err := ParseConfig([]byte(yaml)); err != nil {
+			t.Fatalf("expected valid branch %q to pass ParseConfig, got: %v", b, err)
+		}
+	}
+
+	badBranches := []string{
+		"-f",
+		"--upload-pack=touch /tmp/pwn",
+		"HEAD",
+		"@",
+		"@{-1}",
+		"a..b",
+		"a.lock",
+		"sub/branch.lock",
+		".hidden",
+		"sub/.hidden",
+		"trailing/",
+		"/leading",
+		"trailing.",
+		"a//b",
+		"has space",
+		"a~1",
+		"a^1",
+		"a:b",
+		"a?b",
+		"a*b",
+		"a[b",
+		`a\b`,
+	}
+	for _, b := range badBranches {
+		yaml := fmt.Sprintf("projects:\n  - name: p\n    repo: https://github.com/org/repo.git\n    branch: %q\n", b)
+		if _, err := ParseConfig([]byte(yaml)); err == nil {
+			t.Fatalf("expected invalid branch %q to be rejected by ParseConfig", b)
+		}
+		if _, err := EnsureCheckout(ctx, ProjectConfig{Name: "p", Repo: "https://github.com/org/repo.git", Branch: b}, tmp); err == nil {
+			t.Fatalf("expected invalid branch %q to be rejected by EnsureCheckout", b)
+		}
+	}
+
+	badRepoYAML := "projects:\n  - name: p\n    repo: \"--upload-pack=touch /tmp/pwn\"\n"
+	if _, err := ParseConfig([]byte(badRepoYAML)); err == nil {
+		t.Fatal("expected repo starting with '-' to be rejected by ParseConfig")
+	}
+	if _, err := EnsureCheckout(ctx, ProjectConfig{Name: "p", Repo: "--upload-pack=touch /tmp/pwn"}, tmp); err == nil {
+		t.Fatal("expected repo starting with '-' to be rejected by EnsureCheckout")
 	}
 }

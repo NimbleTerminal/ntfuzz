@@ -404,8 +404,9 @@ to page, `p` to filter projects, and `w` to select a time window. Current revisi
 remain in the table even when detected before the selected window, so quiet
 repositories still show their latest sync health.
 
-Remote repositories are pulled with `git pull --ff-only` at the start of each
-fuzzing round. This observes branch heads, not every intermediate commit in a push.
+Remote repositories are synced with `git fetch --depth 1` and reset to `FETCH_HEAD`
+at the start of each fuzzing round, handling upstream force-pushes cleanly.
+This observes branch heads, not every intermediate commit in a push.
 First observations, including existing checkouts at upgrade, are labeled **baseline**
 and excluded from the new-revision graph. Revision observations and aggregate run
 counts survive pruning of raw runs. Counts exclude dirty checkouts; historical
