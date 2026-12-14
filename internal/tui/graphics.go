@@ -125,11 +125,11 @@ func (m Model) graphSize() (int, int) {
 			used += lipgloss.Height(m.help.View(m.keyMap()))
 		}
 		if m.lastErr != nil {
-			used += lipgloss.Height(errorBannerStyle.Render(fmt.Sprintf("  ⚠ API warning: %v", m.lastErr)))
+			used += lipgloss.Height(m.renderAPIWarningBanner())
 		}
 		for _, p := range m.projects {
 			if p.SyncError != "" {
-				used += lipgloss.Height(errorBannerStyle.Render(fmt.Sprintf("  ⚠ Project %s sync error: %s", p.Name, api.RedactSyncError(p.SyncError))))
+				used += lipgloss.Height(m.renderProjectSyncBanner(p))
 			}
 		}
 		return width, max(4, min(8, max(8, m.height-used)/3))

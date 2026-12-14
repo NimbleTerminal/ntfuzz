@@ -780,6 +780,45 @@ func TestCrashesAndBurndownDistinguishReportedAndDependencyBlame(t *testing.T) {
 		t.Fatalf("expected TUI project sync error banner to redact credentials, got:\n%s", fleetView)
 	}
 
+	// Verify multiline Git sync errors (including git hint: blocks and credentials near truncation boundaries)
+	// collapse onto a single width-bounded banner row without spilling across lines or leaking secrets.
+	multilineErr := "git pull --ff-only: exit status 128 (hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint:\tgit merge --no-ff\nhint:\nhint: or:\nhint:\nhint:\tgit rebase\nfatal: Not possible to fast-forward for https://user:ghp_secret123@github.com/org/nttypeset.git)"
+	collapsedLine := formatSyncErrorLine(multilineErr)
+	if strings.Contains(collapsedLine, "\n") || strings.Contains(collapsedLine, "hint:") || strings.Contains(collapsedLine, "ghp_secret123") || !strings.Contains(collapsedLine, "fatal: Not possible to fast-forward for https://<redacted>@github.com/org/nttypeset.git") {
+		t.Fatalf("unexpected collapsed sync error line: %q", collapsedLine)
+	}
+	m.width = 112
+	m.height = 28
+	proj := api.Project{
+		ID:        10,
+		Name:      "nttypeset",
+		Repo:      "https://github.com/org/nttypeset.git",
+		SyncError: multilineErr,
+	}
+	m.projects = []api.Project{proj}
+	banner := m.renderProjectSyncBanner(proj)
+	if lipgloss.Height(banner) != 1 || lipgloss.Width(banner) > m.width {
+		t.Fatalf("expected single-row banner within width %d, got height=%d width=%d:\n%s", m.width, lipgloss.Height(banner), lipgloss.Width(banner), banner)
+	}
+	if strings.Contains(banner, "hint:") || strings.Contains(banner, "ghp_secret123") || !strings.Contains(banner, "fatal: Not possible to fast-forward") {
+		t.Fatalf("expected banner to drop git hint noise, surface fatal reason, and redact secrets before truncation, got:\n%s", banner)
+	}
+	multilineFleet := m.View().Content
+	if strings.Contains(multilineFleet, "git merge --no-ff") || strings.Contains(multilineFleet, "ghp_secret123") {
+		t.Fatalf("expected fleet view not to spill multiline git hints or secrets, got:\n%s", multilineFleet)
+	}
+
+	// Ensure truncation right across a URL userinfo boundary cannot leak a partial secret prefix.
+	m.width = 66
+	boundaryBanner := m.renderProjectSyncBanner(api.Project{
+		ID:        11,
+		Name:      "nttypeset",
+		SyncError: "auth failed: https://user:ghp_secret123@github.com/org/nttypeset.git",
+	})
+	if strings.Contains(boundaryBanner, "ghp_") || strings.Contains(boundaryBanner, "user:") || lipgloss.Width(boundaryBanner) > m.width {
+		t.Fatalf("expected secret redacted prior to width truncation, got:\n%s", boundaryBanner)
+	}
+
 	// Verify fleet crashes view does not misclassify another project's reported crash as unreported when a project filter is active
 	m.projects = []api.Project{
 		{ID: 1, Name: "nt3d"},

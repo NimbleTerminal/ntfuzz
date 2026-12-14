@@ -929,13 +929,13 @@ func (m Model) View() tea.View {
 	b.WriteString("\n")
 
 	if m.lastErr != nil {
-		b.WriteString(errorBannerStyle.Render(fmt.Sprintf("  ⚠ API warning: %v", m.lastErr)))
+		b.WriteString(m.renderAPIWarningBanner())
 		b.WriteString("\n")
 	}
 
 	for _, p := range m.projects {
 		if p.SyncError != "" {
-			b.WriteString(errorBannerStyle.Render(fmt.Sprintf("  ⚠ Project %s sync error: %s", p.Name, api.RedactSyncError(p.SyncError))))
+			b.WriteString(m.renderProjectSyncBanner(p))
 			b.WriteString("\n")
 		}
 	}
@@ -959,6 +959,68 @@ func (m Model) View() tea.View {
 	v := tea.NewView(b.String())
 	v.AltScreen = true
 	return v
+}
+
+func formatSyncErrorLine(raw string) string {
+	redacted := api.RedactSyncError(raw)
+	rawLines := strings.Split(redacted, "\n")
+	hasFatal := false
+	for _, line := range rawLines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "fatal:") || strings.HasPrefix(t, "error:") {
+			hasFatal = true
+			break
+		}
+	}
+	var nonHint, all []string
+	var prefixBeforeParenHint string
+	for _, line := range rawLines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || trimmed == "hint:" {
+			continue
+		}
+		collapsed := strings.Join(strings.Fields(trimmed), " ")
+		all = append(all, collapsed)
+		if strings.HasPrefix(trimmed, "hint:") {
+			continue
+		}
+		if hasFatal {
+			if idx := strings.Index(collapsed, "(hint:"); idx >= 0 {
+				prefixBeforeParenHint = collapsed[:idx+1]
+				continue
+			}
+		}
+		if prefixBeforeParenHint != "" {
+			collapsed = prefixBeforeParenHint + collapsed
+			prefixBeforeParenHint = ""
+		}
+		nonHint = append(nonHint, collapsed)
+	}
+	if prefixBeforeParenHint == "" && len(nonHint) > 0 {
+		return strings.Join(nonHint, "; ")
+	}
+	if len(all) > 0 {
+		return strings.Join(all, "; ")
+	}
+	return strings.TrimSpace(redacted)
+}
+
+func (m Model) renderErrorBanner(text string) string {
+	return errorBannerStyle.Render(ansi.Truncate(text, max(1, m.width), "…"))
+}
+
+func (m Model) renderAPIWarningBanner() string {
+	if m.lastErr == nil {
+		return ""
+	}
+	return m.renderErrorBanner(fmt.Sprintf("  ⚠ API warning: %s", formatSyncErrorLine(m.lastErr.Error())))
+}
+
+func (m Model) renderProjectSyncBanner(p api.Project) string {
+	if p.SyncError == "" {
+		return ""
+	}
+	return m.renderErrorBanner(fmt.Sprintf("  ⚠ Project %s sync error: %s", p.Name, formatSyncErrorLine(p.SyncError)))
 }
 
 func (m Model) renderHeader() string {
