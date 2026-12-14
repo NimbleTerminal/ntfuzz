@@ -124,7 +124,7 @@ func TestReadOnlyTerminalResizesExistingSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.CloseNow() }()
-	output := make(chan string, 64)
+	output := make(chan []byte, 64)
 	go func() {
 		defer close(output)
 		for {
@@ -134,8 +134,9 @@ func TestReadOnlyTerminalResizesExistingSession(t *testing.T) {
 			}
 			kind, payload, err := sip.DecodeWSMessage(frame)
 			if err == nil && kind == sip.MsgOutput {
+				chunk := append([]byte(nil), payload...)
 				select {
-				case output <- string(payload):
+				case output <- chunk:
 				case <-ctx.Done():
 					return
 				}
@@ -143,6 +144,7 @@ func TestReadOnlyTerminalResizesExistingSession(t *testing.T) {
 		}
 	}()
 	border := regexp.MustCompile("─+")
+	var rendered []byte
 	for _, cols := range []int{140, 80, 120} {
 		data, _ := json.Marshal(sip.ResizeMessage{Cols: cols, Rows: 45})
 		if err := conn.Write(ctx, websocket.MessageBinary, sip.EncodeWSMessage(sip.MsgResize, data)); err != nil {
@@ -152,12 +154,20 @@ func TestReadOnlyTerminalResizesExistingSession(t *testing.T) {
 		found := false
 		for !found {
 			select {
-			case frame, ok := <-output:
+			case chunk, ok := <-output:
 				if !ok {
 					t.Fatal("terminal session closed")
 				}
+				// PTY reads split output into 1 KiB chunks (even mid-UTF-8 rune);
+				// accumulate across chunks and keep only the latest screen clear.
+				rendered = append(rendered, chunk...)
+				text := string(rendered)
+				if idx := strings.LastIndex(text, "\x1b[2J"); idx >= 0 {
+					text = text[idx+len("\x1b[2J"):]
+					rendered = []byte(text)
+				}
 				longest := 0
-				for _, line := range border.FindAllString(frame, -1) {
+				for _, line := range border.FindAllString(text, -1) {
 					longest = max(longest, utf8.RuneCountInString(line))
 				}
 				found = longest == cols-4
